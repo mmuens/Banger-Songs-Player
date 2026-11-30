@@ -1,0 +1,6 @@
+# Banger Songs Player – Laufzeitabhängigkeiten (Python 3.10 – 3.14)
+PySide6>=6.10,<7            # Desktop-Oberfläche (Qt 6, LGPL)
+discord.py[voice]>=2.7.1,<3 # Offizielle Bot-API inkl. Sprachkanäle; 2.7+ unterstützt DAVE (Pflicht seit 03/2026)
+davey>=0.1.0,<0.2           # DAVE-Verschluesselung; 0.2.x braucht prepare/execute_transition, das discord.py 2.7.1 nicht aufruft
+PyNaCl>=1.5                 # Transportverschlüsselung für Discord Voice
+keyring>=25                 # Bot-Token in der Windows-Anmeldeinformationsverwaltung
