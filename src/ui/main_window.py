@@ -1,85 +1,72 @@
-"""Hauptfenster: verbindet Bibliothek, Wiedergabeliste, Player und Discord-Steuerung mit der Engine."""
+"""Hauptfenster (Client): zeigt den zentralen Stand des Servers und schickt alle Aktionen dorthin.
+
+Die App hält keine eigene maßgebliche Datenhaltung mehr: Songs, Wiedergabelisten, Wiedergabestatus und
+Clients kommen als Snapshot vom Server und werden über Echtzeit-Ereignisse aktualisiert. Nach einer
+Wiederverbindung ersetzt ein frischer Snapshot den lokalen Stand vollständig.
+"""
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QKeyCombination, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QSplitter, QStatusBar,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QSplitter,
+                               QStatusBar, QVBoxLayout, QWidget)
 
-from ..application.library_service import LibraryService
-from ..config import secrets
-from ..config.settings import APP_NAME, Paths, RuntimeConfig, get_songs_dir
-from ..library.database import DatabaseError, LibraryDatabase
-from ..library.models import SourceType
-from ..sources.local_file import SUPPORTED_EXTENSIONS
+from ..config.settings import APP_NAME
+from ..library.models import Playlist, PlaylistEntry, Song, SourceType
 from . import theme
-from .dialogs import AddSongDialog, SettingsDialog
-from .engine_client import EngineClient
+from .api_client import ApiClient
+from .client_config import MODE_HOST, ClientSettings, forget_session, save_settings
+from .dialogs import AccountDialog, AddSongDialog, ClientsDialog, SettingsDialog, SongEditDialog, UsersDialog
 from .widgets import DiscordPanel, LibraryPanel, PlayerBar, PlaylistPanel
-from .workers import run_in_background
 
 log = logging.getLogger(__name__)
-
-POSITION_SAVE_INTERVAL = 5.0
 REPEAT_CYCLE = {"off": "all", "all": "one", "one": "off"}
 IMPORTANT_ERRORS = {"invalid_token", "missing_permissions", "voice_lost", "voice_timeout", "voice_deps_missing",
-                    "ffmpeg_missing", "no_token", "connect_failed", "connect_timeout", "missing_voice_activity", "server_muted",
-                    "dave_incompatible",
-                    "no_audio_data"}
+                    "ffmpeg_missing", "no_token", "connect_failed", "connect_timeout", "missing_voice_activity",
+                    "server_muted", "dave_incompatible"}
+ACTION_TEXT = {"started": "hat die Wiedergabe gestartet", "paused": "hat pausiert", "resumed": "hat fortgesetzt",
+               "stopped": "hat gestoppt", "track_changed": "hat den Song gewechselt",
+               "volume_changed": "hat die Lautstärke geändert"}
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, db: LibraryDatabase, service: LibraryService, config: RuntimeConfig, paths: Paths):
+    def __init__(self, api: ApiClient, settings: ClientSettings, snapshot: dict, relogin):
         super().__init__()
-        self.db = db
-        self.service = service
-        self.config = config
-        self.paths = paths
-        self.engine = EngineClient(self)
+        self.api = api
+        self.settings = settings
+        self.relogin = relogin          # Callable: zeigt erneut den Anmeldedialog, liefert neuen Snapshot oder None
+        self.me: dict = {}
+        self.client_id: int | None = None
+        self.server_info: dict = {}
+        self.server_settings: dict = {}
+        self.songs: dict[str, Song] = {}
+        self.playlists: dict[int, dict] = {}
         self.status: dict = {}
-        self.entries = []
-        self._last_entry_saved = None
-        self._last_pos_save = 0.0
-        self._restore_entry = self._int(db.get_setting("last_entry_id"))
-        self._restore_pos = float(db.get_setting("last_position", "0") or 0)
-        self._pending_autojoin = db.get_setting("auto_join", "1") == "1"
-        self._engine_restarts: list[float] = []
+        self.clients: list[dict] = []
+        self.view_playlist_id: int | None = settings.view_playlist_id
+        self._thumb_cache: dict[str, bytes | None] = {}
+        self._thumb_song: str | None = None
+        self._guilds_loaded_for = None
         self._add_dialog: AddSongDialog | None = None
-        self._bot_state = "offline"
-
-        playlists = db.list_playlists()
-        pid = self._int(db.get_setting("current_playlist"))
-        self.playlist_id = pid if pid in {p.id for p in playlists} else playlists[0].id
+        self._clients_dialog: ClientsDialog | None = None
+        self._users_dialog: UsersDialog | None = None
+        self._closing = False
 
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(1100, 680)
+        self.setMinimumSize(1100, 700)
         self.setAcceptDrops(True)
         self._build()
         self._wire()
         self._restore_geometry()
-        self.reload_library()
-        self.reload_playlists()
-        self.reload_entries(sync=False)
-        self.player.set_volume(float(db.get_setting("volume", "0.5") or 0.5))
-        self.player.set_shuffle(db.get_setting("shuffle", "0") == "1")
-        self.player.set_repeat(db.get_setting("repeat", "off") or "off")
-        self.discord.set_ffmpeg(bool(config.ffmpeg))
-        self._show_restored_track()
-        self._import_queue: list[str] = []
-        self._importing = False
-        self.engine.start()
-        QTimer.singleShot(1500, self.sync_songs_folder)
-
-    @staticmethod
-    def _int(value) -> int | None:
-        try:
-            return int(value) if value not in (None, "") else None
-        except ValueError:
-            return None
+        api.event_received.connect(self._on_event)
+        api.snapshot_received.connect(self.apply_snapshot)
+        api.connection_changed.connect(self._on_connection)
+        api.authenticated.connect(lambda msg: setattr(self, "client_id", msg.get("client_id")))
+        api.auth_failed.connect(self._on_auth_failed)
+        self.apply_snapshot(snapshot)
 
     # =============================================================== Aufbau
     def _build(self) -> None:
@@ -100,7 +87,7 @@ class MainWindow(QMainWindow):
         split.addWidget(self.playlist)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
-        split.setSizes([620, 400])
+        split.setSizes([620, 420])
         body.addWidget(split, 1)
         root.addLayout(body, 1)
         self.player = PlayerBar()
@@ -115,19 +102,13 @@ class MainWindow(QMainWindow):
         self._msg_timer.timeout.connect(lambda: self.status_msg.setText(""))
 
     def _wire(self) -> None:
-        e = self.engine
-        e.connected.connect(self._engine_connected)
-        e.disconnected.connect(lambda: self.discord.set_bot_state("engine"))
-        e.status_changed.connect(self._on_status)
-        e.error_event.connect(self._on_engine_error)
-        e.engine_failed.connect(self._on_engine_failed)
-        e.event_received.connect(self._on_engine_event)
-
         lib = self.library
         lib.add_requested.connect(lambda: self.open_add_dialog())
         lib.add_to_playlist.connect(self.add_songs_to_playlist)
         lib.play_now.connect(self.play_song_now)
         lib.delete_songs.connect(self.delete_songs)
+        lib.edit_song.connect(self.edit_song)
+        lib.download_song.connect(self.download_song)
 
         pl = self.playlist
         pl.playlist_selected.connect(self.select_playlist)
@@ -135,9 +116,13 @@ class MainWindow(QMainWindow):
         pl.rename_playlist.connect(self.rename_playlist)
         pl.delete_playlist.connect(self.delete_playlist)
         pl.play_entry.connect(self.play_entry)
-        pl.remove_entries.connect(self.remove_entries)
+        pl.remove_entries.connect(lambda ids: self._cmd("remove_entries", {"playlist_id": self.view_playlist_id,
+                                                                           "entry_ids": ids}))
         pl.reorder.connect(self.reorder_entries)
+        pl.move_entry.connect(lambda eid, idx: self._cmd("move_entry", {"playlist_id": self.view_playlist_id,
+                                                                        "entry_id": eid, "index": idx}))
         pl.clear.connect(self.clear_playlist)
+        pl.play_playlist.connect(lambda: self._cmd("play_playlist", {"playlist_id": self.view_playlist_id}))
 
         p = self.player
         p.play_pause.connect(self.play_pause)
@@ -145,18 +130,22 @@ class MainWindow(QMainWindow):
         p.next.connect(lambda: self._cmd("next"))
         p.previous.connect(lambda: self._cmd("previous"))
         p.seek.connect(lambda pos: self._cmd("seek", {"position": pos}))
-        p.volume_changed.connect(self.set_volume)
-        p.shuffle_toggled.connect(self.set_shuffle)
+        p.volume_changed.connect(lambda v: self._cmd("set_volume", {"volume": v}))
+        p.shuffle_toggled.connect(lambda on: self._cmd("set_shuffle", {"enabled": on}))
         p.repeat_clicked.connect(self.cycle_repeat)
 
         d = self.discord
-        d.connect_clicked.connect(lambda: self.connect_bot(auto=False))
+        d.connect_clicked.connect(lambda: self._cmd("connect", on_ok=lambda _r: self.load_guilds()))
         d.disconnect_clicked.connect(lambda: self._cmd("disconnect"))
         d.guild_selected.connect(self.load_channels)
         d.refresh_clicked.connect(self.load_guilds)
-        d.join_clicked.connect(self.join_channel)
+        d.join_clicked.connect(lambda g, c: self._cmd("join", {"guild_id": g, "channel_id": c},
+                                                      on_ok=lambda _r: self.notify("Sprachkanal betreten.", "ok")))
         d.leave_clicked.connect(lambda: self._cmd("leave"))
         d.settings_clicked.connect(self.open_settings)
+        d.clients_clicked.connect(self.open_clients)
+        d.users_clicked.connect(self.open_users)
+        d.account_clicked.connect(self.open_account)
 
         for seq, slot in ((QKeySequence("Ctrl+Space"), self.play_pause),
                           (QKeySequence(QKeyCombination(Qt.Key.Key_MediaPlay)), self.play_pause),
@@ -176,168 +165,178 @@ class MainWindow(QMainWindow):
         self._msg_timer.start(ms)
 
     def alert(self, title: str, text: str) -> None:
-        box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, self)
-        box.open()
+        QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, self).open()
 
-    def _cmd(self, cmd: str, args: dict | None = None, on_ok=None, quiet_codes=()) -> None:
+    def _cmd(self, cmd: str, args: dict | None = None, on_ok=None, on_error=None) -> None:
         def cb(ok, payload):
             if ok:
                 if on_ok:
                     on_ok(payload)
                 return
-            code = payload.get("code", "")
-            msg = payload.get("message", "Unbekannter Fehler")
-            if code in quiet_codes:
+            code, msg = payload.get("code", ""), payload.get("message", "Unbekannter Fehler")
+            if on_error and on_error(code, msg):
                 return
-            if code in ("not_in_voice", "bot_offline"):
+            if code in ("not_in_voice", "bot_offline", "offline", "conflict"):
                 self.notify(msg, "warn")
-            elif code in IMPORTANT_ERRORS:
-                self.alert("Discord", msg)
+            elif code in IMPORTANT_ERRORS or code == "forbidden":
+                self.alert("Banger Songs Player", msg)
             else:
                 self.notify(msg, "error")
-        self.engine.request(cmd, args, cb)
+        self.api.request(cmd, args, cb)
 
-    # ================================================================ Engine
-    def _engine_connected(self) -> None:
-        self.notify("Audio-Engine bereit.", "ok", 3000)
-        vol = float(self.db.get_setting("volume", "0.5") or 0.5)
-        self._cmd("set_volume", {"volume": vol})
-        self._cmd("set_shuffle", {"enabled": self.db.get_setting("shuffle", "0") == "1"})
-        self._cmd("set_repeat", {"mode": self.db.get_setting("repeat", "off") or "off"})
-        self.sync_queue(initial=True)
-        if self.db.get_setting("auto_connect", "1") == "1" and secrets.get_token():
-            self.connect_bot(auto=True)
+    # =============================================================== Rechte
+    @property
+    def is_admin(self) -> bool:
+        return self.me.get("role") == "admin"
+
+    def can(self, what: str) -> bool:
+        if self.is_admin:
+            return True
+        return bool((self.server_info.get("permissions") or {}).get(what, False))
+
+    def _apply_permissions(self) -> None:
+        self.library.set_permissions(can_upload=self.can("users_can_upload"),
+                                     can_edit_songs=self.can("users_can_edit_songs"),
+                                     can_edit_playlists=self.can("users_can_edit_playlists"), is_admin=self.is_admin)
+        self.playlist.set_permissions(can_edit=self.can("users_can_edit_playlists"), can_delete=self.is_admin)
+        self.discord.set_admin(self.is_admin)
+
+    # ============================================================== Snapshot
+    def apply_snapshot(self, snap: dict) -> None:
+        if not snap:
+            return
+        self.me = snap.get("me") or self.me
+        self.server_info = snap.get("server") or {}
+        self.server_settings = snap.get("settings") or {}
+        self.songs = {s["id"]: Song.from_dict(s) for s in snap.get("songs", [])}
+        self.playlists = {p["id"]: p for p in snap.get("playlists", [])}
+        self.clients = snap.get("clients", [])
+        if self.view_playlist_id not in self.playlists:
+            active = (snap.get("status", {}).get("playback") or {}).get("playlist_id")
+            self.view_playlist_id = active if active in self.playlists else (min(self.playlists) if self.playlists
+                                                                            else None)
+        self._apply_permissions()
+        self._render_library()
+        self._render_playlists()
+        self._on_status(snap.get("status") or {})
+        self._update_session()
+        if self._clients_dialog:
+            self._clients_dialog.set_clients(self.clients)
+        self._guilds_loaded_for = None
+        self._maybe_load_guilds()
+
+    def _update_session(self) -> None:
+        self.discord.set_session(self.server_info.get("name", "?"), self.me.get("username", "?"),
+                                 self.me.get("role", "user"), self.api.state, len(self.clients))
+        self.setWindowTitle(f"{APP_NAME} – {self.server_info.get('name', '')}")
+
+    def _on_connection(self, state: str) -> None:
+        self._update_session()
+        if state == "reconnecting":
+            self.notify("Verbindung zum Server unterbrochen – verbinde neu …", "warn", 60000)
+            self.discord.set_bot_state("engine")
+        elif state == "connected":
+            self.notify("Mit dem Server verbunden.", "ok", 3000)
+
+    def _on_auth_failed(self, code: str, message: str, _setup: bool) -> None:
+        if self._closing or not self.isVisible():
+            return
+        QTimer.singleShot(0, lambda: self._relogin(message))
+
+    def _relogin(self, message: str) -> None:
+        snap = self.relogin(message)
+        if snap is None:
+            self._closing = True
+            self.close()
         else:
-            self.discord.set_bot_state("offline")
-            if not secrets.get_token():
-                self.discord.hint.setText("Noch kein Bot-Token hinterlegt. Öffne die Einstellungen (Zahnrad).")
+            self.apply_snapshot(snap)
 
-    def _on_engine_failed(self, message: str) -> None:
-        log.error("Engine-Fehler: %s", message)
-        self.discord.set_bot_state("error", error="Audio-Engine nicht verfügbar")
-        if "discord.py fehlt" in message:
-            self.alert("Audio-Engine", "discord.py ist nicht installiert. Bitte scripts\\setup.ps1 ausführen.\n\n"
-                       + message)
-            return
-        now = time.monotonic()
-        self._engine_restarts = [t for t in self._engine_restarts if now - t < 120] + [now]
-        if len(self._engine_restarts) <= 3:
-            self.notify("Audio-Engine wurde beendet – starte neu …", "warn")
-            self._pending_autojoin = self.db.get_setting("auto_join", "1") == "1"
-            QTimer.singleShot(1500, self.engine.start)
-        else:
-            box = QMessageBox(QMessageBox.Icon.Critical, "Audio-Engine",
-                              "Die Audio-Engine stürzt wiederholt ab. Details stehen in logs\\engine.log.\n\n"
-                              + message, QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Close, self)
-            box.buttonClicked.connect(lambda b: self.engine.start()
-                                      if box.standardButton(b) == QMessageBox.StandardButton.Retry else None)
-            box.open()
+    # ============================================================== Rendern
+    def _render_library(self) -> None:
+        self.library.set_songs(sorted(self.songs.values(), key=lambda s: s.added_at or "", reverse=True))
 
-    def _on_engine_error(self, err: dict) -> None:
-        code, msg = err.get("code", ""), err.get("message", "")
-        if code in IMPORTANT_ERRORS:
-            self.alert("Discord", msg)
-        else:
-            self.notify(msg, "error", 12000)
+    def _entries(self, playlist_id) -> list[PlaylistEntry]:
+        pl = self.playlists.get(playlist_id)
+        if not pl:
+            return []
+        return [PlaylistEntry(e["entry_id"], e["position"], self.songs[e["song_id"]])
+                for e in pl.get("entries", []) if e["song_id"] in self.songs]
 
-    # ===================================================== Songs-Ordner / DMs
-    def _on_engine_event(self, name: str, data: dict) -> None:
-        if name == "media_saved":
-            files = [f for f in data.get("files", []) if isinstance(f, str)]
-            if files:
-                self.notify(f"Per Discord empfangen: {', '.join(Path(f).name for f in files)}", "ok")
-                self.queue_imports(files)
+    def _render_playlists(self) -> None:
+        pls = [Playlist(id=p["id"], name=p["name"], created_at=p.get("created_at", ""))
+               for p in sorted(self.playlists.values(), key=lambda p: p["id"])]
+        self.playlist.set_playlists(pls, self.view_playlist_id)
+        self._render_entries()
 
-    def sync_songs_folder(self) -> None:
-        """Nimmt Dateien aus dem Songs-Ordner, die noch nicht in der Bibliothek sind, automatisch auf."""
-        folder = get_songs_dir()
-        if not folder.is_dir():
-            return
-        known = set()
-        try:
-            known = {(s.local_path or s.source).lower() for s in self.db.list_songs()}
-        except DatabaseError:
-            return
-        new = []
-        for p in sorted(folder.iterdir()):
-            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in SUPPORTED_EXTENSIONS:
-                if str(p.resolve()).lower() not in known:
-                    new.append(str(p))
-        if new:
-            log.info("%d neue Datei(en) im Songs-Ordner", len(new))
-            self.queue_imports(new)
+    def _render_entries(self) -> None:
+        self.playlist.set_entries(self._entries(self.view_playlist_id))
+        self._update_active_marker()
 
-    def queue_imports(self, files: list[str]) -> None:
-        self._import_queue.extend(files)
-        if not self._importing:
-            self._next_import()
+    def _update_active_marker(self) -> None:
+        pb = self.status.get("playback") or {}
+        active = pb.get("playlist_id")
+        is_active = active == self.view_playlist_id
+        self.playlist.set_active(is_active, (self.playlists.get(active) or {}).get("name"))
+        track = pb.get("track") or {}
+        self.playlist.set_current_entry(track.get("entry_id") if is_active and pb.get("state") != "stopped" else None)
 
-    def _next_import(self) -> None:
-        if not self._import_queue:
-            self._importing = False
-            self.reload_library()
-            return
-        self._importing = True
-        path = self._import_queue.pop(0)
-
-        def failed(err, p=path):
-            log.warning("Import fehlgeschlagen (%s): %s", Path(p).name, err.get("message"))
-            self.notify(f"{Path(p).name}: {err.get('message')}", "error")
-            self._next_import()
-
-        run_in_background(lambda p=path: self.service.import_reference(p), lambda _r: self._next_import(), failed)
-
-    # ============================================================== Discord
-    def connect_bot(self, auto: bool = False) -> None:
-        if not secrets.get_token():
-            if not auto:
-                self.open_settings()
-            return
-        self.discord.set_bot_state("connecting")
-
-        def cb(ok, payload):
-            if ok:
-                self.load_guilds()
+    # ============================================================== Ereignisse
+    def _on_event(self, name: str, data: dict) -> None:
+        by = data.get("by")
+        mine = by == self.me.get("username")
+        if name == "status":
+            self._on_status(data)
+        elif name == "playback":
+            if data.get("by") and not mine and data.get("action") in ACTION_TEXT:
+                title = f" („{data.get('title')}“)" if data.get("title") and data["action"] != "volume_changed" else ""
+                self.notify(f"{data['by']} {ACTION_TEXT[data['action']]}{title}", "info", 5000)
+        elif name in ("song_added", "song_updated"):
+            song = Song.from_dict(data["song"])
+            self.songs[song.id] = song
+            self._render_library()
+            self._render_entries()
+            if name == "song_added" and not mine:
+                self.notify(f"Neuer Song von {by or 'jemandem'}: {song.title}", "ok", 5000)
+        elif name == "song_deleted":
+            self.songs.pop(data.get("song_id"), None)
+            self._render_library()
+            self._render_entries()
+        elif name in ("playlist_created", "playlist_updated"):
+            pl = data["playlist"]
+            self.playlists[pl["id"]] = pl
+            if name == "playlist_created" or data.get("change") == "renamed":
+                self._render_playlists()
+            elif pl["id"] == self.view_playlist_id:
+                self._render_entries()
+            if data.get("change") == "conflict":
+                self.notify("Die Wiedergabeliste wurde inzwischen geändert – Ansicht aktualisiert.", "warn")
+        elif name == "playlist_deleted":
+            self.playlists.pop(data.get("playlist_id"), None)
+            if self.view_playlist_id not in self.playlists and self.playlists:
+                self.view_playlist_id = min(self.playlists)
+            self._render_playlists()
+        elif name == "clients_changed":
+            self.clients = data.get("clients", [])
+            self._update_session()
+            if self._clients_dialog:
+                self._clients_dialog.set_clients(self.clients)
+        elif name == "settings_changed":
+            self.server_settings = data
+        elif name == "users_changed":
+            if self._users_dialog:
+                self._users_dialog.refresh()
+        elif name == "error":
+            code, msg = data.get("code", ""), data.get("message", "")
+            if code in IMPORTANT_ERRORS:
+                self.alert("Discord", msg)
             else:
-                self.discord.set_bot_state("error", error=payload.get("message"))
-                if auto:
-                    self.notify(payload.get("message", ""), "error", 15000)
-                else:
-                    self.alert("Discord", payload.get("message", "Verbindung fehlgeschlagen"))
-        self.engine.request("connect", {}, cb)
+                self.notify(msg, "error", 12000)
 
-    def load_guilds(self) -> None:
-        def ok(guilds):
-            self.discord.set_guilds(guilds, self.db.get_setting("last_guild"))
-        self._cmd("list_guilds", on_ok=ok)
-
-    def load_channels(self, guild_id: str) -> None:
-        self.db.set_setting("last_guild", guild_id)
-
-        def ok(channels):
-            saved = self.db.get_setting("last_channel")
-            self.discord.set_channels(channels, saved)
-            if self._pending_autojoin:
-                self._pending_autojoin = False
-                ch = next((c for c in channels if c["id"] == saved), None)
-                voice = (self.status.get("voice") or {}).get("state")
-                if ch and ch.get("can_join") and voice != "connected":
-                    self.join_channel(guild_id, saved)
-        self._cmd("list_channels", {"guild_id": guild_id}, on_ok=ok)
-
-    def join_channel(self, guild_id: str, channel_id: str) -> None:
-        def ok(_):
-            self.db.set_setting("last_guild", guild_id)
-            self.db.set_setting("last_channel", channel_id)
-            self.notify("Sprachkanal betreten.", "ok", 3000)
-        self._cmd("join", {"guild_id": guild_id, "channel_id": channel_id}, on_ok=ok)
-
-    # ============================================================== Status
     def _on_status(self, st: dict) -> None:
+        if not st:
+            return
         self.status = st
         bot = st.get("bot") or {}
-        if bot.get("state") != self._bot_state:
-            self._bot_state = bot.get("state")
         self.discord.set_bot_state(bot.get("state", "offline"), bot.get("user"), bot.get("error"))
         voice = st.get("voice") or {}
         self.discord.set_voice(voice.get("guild"), voice.get("channel"), voice.get("state", "disconnected"))
@@ -349,307 +348,259 @@ class MainWindow(QMainWindow):
         self.player.set_playing(state in ("playing", "loading"))
         self.player.set_shuffle(bool(pb.get("shuffle")))
         self.player.set_repeat(pb.get("repeat", "off"))
+        if pb.get("volume") is not None and not self.player.volume.isSliderDown() \
+                and not self.player._vol_timer.isActive():
+            self.player.set_volume(float(pb["volume"]))
         if track:
             sub = track.get("artist") or SourceType.LABELS.get(track.get("source_type"), "")
-            self.player.set_track(track.get("title"), sub, track.get("thumbnail_path"))
+            self.player.set_track(track.get("title"), sub, None)
+            self._show_thumbnail(track)
         else:
             self.player.set_track(None)
+            self._thumb_song = None
         channel = (voice.get("channel") or {}).get("name")
-        texts = {
-            "loading": ("Lade …", theme.WARNING),
-            "playing": (f"Läuft in #{channel}" if channel else "Läuft", theme.SUCCESS),
-            "paused": ("Pausiert", theme.MUTED),
-            "interrupted": ("Unterbrochen – warte auf Sprachverbindung …", theme.WARNING),
-            "stopped": ("", None),
-        }
+        texts = {"loading": ("Lade …", theme.WARNING),
+                 "playing": (f"Läuft in #{channel}" if channel else "Läuft", theme.SUCCESS),
+                 "paused": ("Pausiert", theme.MUTED),
+                 "interrupted": ("Unterbrochen – warte auf Sprachverbindung …", theme.WARNING),
+                 "stopped": ("", None)}
         self.player.set_state_text(*texts.get(state, ("", None)))
-        position = float(pb.get("position") or 0)
-        if state == "stopped" and self._restore_entry is not None and track and \
-                track.get("entry_id") == self._restore_entry:
-            position = self._restore_pos
-        self.player.set_progress(position, pb.get("duration"))
+        self.player.set_progress(float(pb.get("position") or 0), pb.get("duration"))
         self.player.set_seekable(state in ("playing", "paused") and bool(pb.get("duration")))
-        active = track.get("entry_id") if (track and state != "stopped") else None
-        self.playlist.set_current_entry(active)
-        self._persist_position(track, state, position)
+        self._update_active_marker()
+        self._maybe_load_guilds()
 
-    def _persist_position(self, track, state, position) -> None:
-        entry = track.get("entry_id") if track else None
-        try:
-            if entry is not None and entry != self._last_entry_saved:
-                self._last_entry_saved = entry
-                self.db.set_setting("last_entry_id", entry)
-            now = time.monotonic()
-            if state in ("playing", "paused") and now - self._last_pos_save > POSITION_SAVE_INTERVAL:
-                self._last_pos_save = now
-                self.db.set_setting("last_position", round(position, 1))
-                self._restore_entry = None  # neue Wiedergabe ersetzt den gespeicherten Stand
-            elif state == "stopped" and self._restore_entry is None and self._last_pos_save:
-                self._last_pos_save = 0.0
-                self.db.set_setting("last_position", 0)
-        except DatabaseError as exc:
-            log.warning("Position konnte nicht gespeichert werden: %s", exc)
+    def _show_thumbnail(self, track: dict) -> None:
+        sid = track.get("song_id")
+        if sid == self._thumb_song:
+            return
+        self._thumb_song = sid
+        if not track.get("has_thumbnail"):
+            self.player.set_thumbnail_data(None)
+            return
+        if sid in self._thumb_cache:
+            self.player.set_thumbnail_data(self._thumb_cache[sid])
+            return
 
-    def _show_restored_track(self) -> None:
-        entry = next((e for e in self.entries if e.entry_id == self._restore_entry), None)
-        if entry:
-            self.player.set_track(entry.song.title, entry.song.artist or "", entry.song.thumbnail_path)
-            self.player.set_progress(self._restore_pos, entry.song.duration)
+        def got(data, s=sid):
+            self._thumb_cache[s] = data
+            if self._thumb_song == s:
+                self.player.set_thumbnail_data(data)
+        self.api.fetch_thumbnail(sid, got)
+
+    # =============================================================== Discord
+    def _maybe_load_guilds(self) -> None:
+        bot = (self.status.get("bot") or {})
+        if bot.get("state") == "online" and self._guilds_loaded_for != bot.get("user"):
+            self._guilds_loaded_for = bot.get("user")
+            self.load_guilds()
+
+    def load_guilds(self) -> None:
+        self._cmd("list_guilds", on_ok=lambda guilds: self.discord.set_guilds(
+            guilds, (self.status.get("voice") or {}).get("guild", {}).get("id") if (self.status.get("voice") or {})
+            .get("guild") else self.server_settings.get("last_guild")))
+
+    def load_channels(self, guild_id: str) -> None:
+        voice_ch = ((self.status.get("voice") or {}).get("channel") or {}).get("id")
+        self._cmd("list_channels", {"guild_id": guild_id},
+                  on_ok=lambda chans: self.discord.set_channels(chans, voice_ch or
+                                                                self.server_settings.get("last_channel")))
 
     # ============================================================ Wiedergabe
     def play_pause(self) -> None:
-        state = (self.status.get("playback") or {}).get("state", "stopped")
+        pb = self.status.get("playback") or {}
+        state = pb.get("state", "stopped")
         if state == "playing":
             self._cmd("pause")
         elif state == "paused":
             self._cmd("resume")
         elif state == "loading":
             return
+        elif pb.get("playlist_id") != self.view_playlist_id and self.view_playlist_id is not None:
+            self._cmd("play_playlist", {"playlist_id": self.view_playlist_id})
         else:
-            pb = self.status.get("playback") or {}
-            track = pb.get("track") or {}
-            args = {}
-            if self._restore_entry is not None and track.get("entry_id") == self._restore_entry \
-                    and self._restore_pos > 2:
-                args["start_at"] = self._restore_pos
-            self._restore_entry = None
-            self._cmd("play", args)
+            self._cmd("play", {})
 
     def play_entry(self, entry_id: int) -> None:
-        idx = next((i for i, e in enumerate(self.entries) if e.entry_id == entry_id), None)
-        if idx is not None:
-            self._restore_entry = None
-            self._cmd("play", {"index": idx})
+        self._cmd("play", {"playlist_id": self.view_playlist_id, "entry_id": entry_id})
 
     def play_song_now(self, song_id: str) -> None:
-        entry = next((e for e in self.entries if e.song.id == song_id), None)
-        if entry is None:
-            try:
-                ids = self.db.add_to_playlist(self.playlist_id, [song_id])
-            except DatabaseError as exc:
-                self.notify(str(exc), "error")
-                return
-            self.reload_entries(on_synced=lambda: self.play_entry(ids[0]))
+        entry = next((e for e in self._entries(self.view_playlist_id) if e.song.id == song_id), None)
+        if entry:
+            self.play_entry(entry.entry_id)
             return
-        self.play_entry(entry.entry_id)
+        if not self.can("users_can_edit_playlists"):
+            self.notify("Der Song ist nicht in der Wiedergabeliste, und du darfst sie nicht bearbeiten.", "warn")
+            return
 
-    def set_volume(self, volume: float) -> None:
-        self._safe_setting("volume", round(volume, 2))
-        self._cmd("set_volume", {"volume": volume})
-
-    def set_shuffle(self, enabled: bool) -> None:
-        self._safe_setting("shuffle", "1" if enabled else "0")
-        self._cmd("set_shuffle", {"enabled": enabled})
+        def added(pl):
+            if pl:
+                self.playlists[pl["id"]] = pl
+                last = [e for e in pl["entries"] if e["song_id"] == song_id]
+                if last:
+                    self.play_entry(last[-1]["entry_id"])
+        self._cmd("add_to_playlist", {"playlist_id": self.view_playlist_id, "song_ids": [song_id]}, on_ok=added)
 
     def cycle_repeat(self) -> None:
-        current = (self.status.get("playback") or {}).get("repeat") or self.db.get_setting("repeat", "off")
+        current = (self.status.get("playback") or {}).get("repeat", "off")
         mode = REPEAT_CYCLE.get(current, "off")
         self.player.set_repeat(mode)
-        self._safe_setting("repeat", mode)
         self._cmd("set_repeat", {"mode": mode})
 
-    def _safe_setting(self, key, value) -> None:
-        try:
-            self.db.set_setting(key, value)
-        except DatabaseError as exc:
-            self.notify(str(exc), "error")
-
     # ============================================================ Bibliothek
-    def reload_library(self) -> None:
-        try:
-            self.library.set_songs(self.db.list_songs())
-        except DatabaseError as exc:
-            self.notify(str(exc), "error")
-
     def open_add_dialog(self, files: list[str] | None = None) -> None:
+        if not self.can("users_can_upload"):
+            self.notify("Du darfst keine Songs hinzufügen.", "warn")
+            return
         if self._add_dialog is None:
-            self._add_dialog = AddSongDialog(self.service, self)
-            self._add_dialog.imported.connect(self._song_imported)
+            self._add_dialog = AddSongDialog(self.api, lambda: self.view_playlist_id,
+                                             self.server_info.get("upload_formats") or ["mp3", "mp4"],
+                                             self.server_info.get("max_upload_mb", 200),
+                                             self.can("users_can_edit_playlists"), self)
             self._add_dialog.finished.connect(lambda _r: setattr(self, "_add_dialog", None))
         self._add_dialog.show()
         self._add_dialog.raise_()
         self._add_dialog.activateWindow()
         if files:
-            self._add_dialog.import_files(files)
-
-    def _song_imported(self, song_id: str, add_to_playlist: bool) -> None:
-        self.reload_library()
-        if add_to_playlist:
-            self.add_songs_to_playlist([song_id])
+            self._add_dialog.upload_files(files)
 
     def add_songs_to_playlist(self, song_ids: list[str]) -> None:
-        try:
-            self.db.add_to_playlist(self.playlist_id, song_ids)
-        except DatabaseError as exc:
-            self.notify(str(exc), "error")
+        if self.view_playlist_id is None:
             return
-        self.reload_entries()
-        self.notify(f"{len(song_ids)} Song(s) zur Wiedergabeliste hinzugefügt.", "ok", 3000)
+        self._cmd("add_to_playlist", {"playlist_id": self.view_playlist_id, "song_ids": song_ids},
+                  on_ok=lambda _r: self.notify(f"{len(song_ids)} Song(s) hinzugefügt.", "ok", 3000))
 
     def delete_songs(self, song_ids: list[str]) -> None:
-        if not song_ids:
+        if not song_ids or not self.is_admin:
             return
-        res = QMessageBox.question(self, "Songs löschen",
-                                   f"{len(song_ids)} Song(s) aus der Bibliothek und allen Wiedergabelisten "
-                                   "entfernen? Lokale Dateien bleiben auf der Festplatte erhalten.")
-        if res != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, "Songs löschen",
+                                f"{len(song_ids)} Song(s) für ALLE Nutzer aus der Bibliothek, allen Wiedergabelisten "
+                                "und dem Server-Speicher löschen?") != QMessageBox.StandardButton.Yes:
             return
-        playing_song = ((self.status.get("playback") or {}).get("track") or {}).get("song_id")
-        try:
-            for sid in song_ids:
-                song = self.db.get_song(sid)
-                self.db.delete_song(sid)
-                if song and song.thumbnail_path and Path(song.thumbnail_path).is_relative_to(self.paths.thumbnails):
-                    Path(song.thumbnail_path).unlink(missing_ok=True)
-        except (DatabaseError, OSError) as exc:
-            self.notify(f"Löschen fehlgeschlagen: {exc}", "error")
-        if playing_song in song_ids:
-            self._cmd("stop")
-        self.reload_library()
-        self.reload_entries()
+        for sid in song_ids:
+            self._cmd("delete_song", {"song_id": sid})
+
+    def edit_song(self, song_id: str) -> None:
+        song = self.songs.get(song_id)
+        if not song:
+            return
+        dlg = SongEditDialog(song, self)
+        if dlg.exec():
+            self._cmd("update_song", {"song_id": song_id, **dlg.values()})
+
+    def download_song(self, song_id: str) -> None:
+        song = self.songs.get(song_id)
+        if not song:
+            return
+        default = str(Path.home() / "Downloads" / (song.original_filename or f"{song.title}.{song.file_format or 'mp3'}"))
+        target, _ = QFileDialog.getSaveFileName(self, "Song speichern", default)
+        if not target:
+            return
+        self.notify(f"Lade {song.title} herunter …", "info", 60000)
+        self.api.download(song_id, target, lambda got, total: None,
+                          lambda ok, msg: self.notify(f"Gespeichert: {msg}" if ok else f"Download fehlgeschlagen: {msg}",
+                                                      "ok" if ok else "error"))
 
     # ======================================================= Wiedergabelisten
-    def reload_playlists(self) -> None:
-        self.playlist.set_playlists(self.db.list_playlists(), self.playlist_id)
-
-    def reload_entries(self, sync: bool = True, on_synced=None) -> None:
-        try:
-            self.entries = self.db.get_entries(self.playlist_id)
-        except DatabaseError as exc:
-            self.notify(str(exc), "error")
-            return
-        self.playlist.set_entries(self.entries)
-        if sync:
-            self.sync_queue(on_synced=on_synced)
-
-    def sync_queue(self, initial: bool = False, on_synced=None) -> None:
-        items = [e.to_queue_item() for e in self.entries]
-        args = {"tracks": items}
-        if initial and self._restore_entry is not None:
-            args["current_entry_id"] = self._restore_entry
-        self._cmd("set_queue", args, on_ok=(lambda _r: on_synced()) if on_synced else None)
-
     def select_playlist(self, playlist_id: int) -> None:
-        if playlist_id == self.playlist_id:
-            return
-        self.playlist_id = playlist_id
-        self._safe_setting("current_playlist", playlist_id)
-        self.reload_entries()
+        if playlist_id != self.view_playlist_id:
+            self.view_playlist_id = playlist_id
+            self.settings.view_playlist_id = playlist_id
+            self._render_entries()
 
     def create_playlist(self) -> None:
         name, ok = QInputDialog.getText(self, "Neue Wiedergabeliste", "Name:")
         if ok and name.strip():
-            pl = self.db.create_playlist(name)
-            self.playlist_id = pl.id
-            self._safe_setting("current_playlist", pl.id)
-            self.reload_playlists()
-            self.reload_entries()
+            def created(pl):
+                if pl:
+                    self.playlists[pl["id"]] = pl
+                    self.view_playlist_id = pl["id"]
+                    self._render_playlists()
+            self._cmd("create_playlist", {"name": name.strip()}, on_ok=created)
 
     def rename_playlist(self) -> None:
-        current = next((p for p in self.db.list_playlists() if p.id == self.playlist_id), None)
-        if not current:
+        pl = self.playlists.get(self.view_playlist_id)
+        if not pl:
             return
-        name, ok = QInputDialog.getText(self, "Wiedergabeliste umbenennen", "Name:", text=current.name)
+        name, ok = QInputDialog.getText(self, "Wiedergabeliste umbenennen", "Name:", text=pl["name"])
         if ok and name.strip():
-            self.db.rename_playlist(self.playlist_id, name)
-            self.reload_playlists()
+            self._cmd("rename_playlist", {"playlist_id": pl["id"], "name": name.strip()})
 
     def delete_playlist(self) -> None:
-        current = next((p for p in self.db.list_playlists() if p.id == self.playlist_id), None)
-        if not current:
+        pl = self.playlists.get(self.view_playlist_id)
+        if not pl:
             return
         if QMessageBox.question(self, "Wiedergabeliste löschen",
-                                f"„{current.name}“ löschen? Die Songs bleiben in der Bibliothek.") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        self.db.delete_playlist(self.playlist_id)
-        self.playlist_id = self.db.list_playlists()[0].id
-        self._safe_setting("current_playlist", self.playlist_id)
-        self.reload_playlists()
-        self.reload_entries()
-
-    def remove_entries(self, entry_ids: list[int]) -> None:
-        try:
-            self.db.remove_entries(entry_ids)
-        except DatabaseError as exc:
-            self.notify(str(exc), "error")
-        self.reload_entries()
+                                f"„{pl['name']}“ für alle löschen? Die Songs bleiben in der Bibliothek.") \
+                == QMessageBox.StandardButton.Yes:
+            self._cmd("delete_playlist", {"playlist_id": pl["id"]})
 
     def reorder_entries(self, entry_ids: list[int]) -> None:
-        try:
-            self.db.reorder(self.playlist_id, entry_ids)
-        except DatabaseError as exc:
-            self.notify(str(exc), "error")
-        self.reload_entries()
+        pl = self.playlists.get(self.view_playlist_id)
+        if not pl:
+            return
+        self._cmd("reorder_playlist", {"playlist_id": pl["id"], "entry_ids": entry_ids,
+                                       "revision": pl.get("revision")},
+                  on_error=lambda code, msg: (self._render_entries(), False)[1])
 
     def clear_playlist(self) -> None:
-        if not self.entries:
-            return
-        if QMessageBox.question(self, "Wiedergabeliste leeren", "Alle Songs aus dieser Wiedergabeliste entfernen?") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        self.db.clear_playlist(self.playlist_id)
-        self.reload_entries()
+        pl = self.playlists.get(self.view_playlist_id)
+        if pl and pl.get("entries") and QMessageBox.question(
+                self, "Wiedergabeliste leeren", f"Alle Songs aus „{pl['name']}“ für alle entfernen?") \
+                == QMessageBox.StandardButton.Yes:
+            self._cmd("clear_playlist", {"playlist_id": pl["id"]})
 
-    # ============================================================ Einstellungen
+    # ============================================================== Dialoge
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.db, self.config, self)
-        changed = {"token": False}
-        dlg.token_changed.connect(lambda: changed.__setitem__("token", True))
+        dlg = SettingsDialog(self.api, self.server_info, self.server_settings, self.is_admin,
+                             self.settings.mode == MODE_HOST, bool(self.status.get("ffmpeg", True)), self)
         dlg.exec()
-        if changed["token"]:
-            token = secrets.get_token()
-            if not token:
-                self._cmd("disconnect")
-            elif self.engine.is_ready:
-                def reconnect(_=None):
-                    self.discord.set_bot_state("connecting")
-                    self.engine.request("connect", {"token": token},
-                                        lambda ok, p: self.load_guilds() if ok else
-                                        self.alert("Discord", p.get("message", "Verbindung fehlgeschlagen")))
-                if self._bot_state in ("online", "reconnecting"):
-                    self._cmd("disconnect", on_ok=reconnect)
-                else:
-                    reconnect()
 
-    # ============================================================ Drag & Drop
+    def open_clients(self) -> None:
+        self._clients_dialog = ClientsDialog(self.api, self.clients, self.client_id, self.is_admin, self)
+        self._clients_dialog.finished.connect(lambda _r: setattr(self, "_clients_dialog", None))
+        self._clients_dialog.show()
+
+    def open_users(self) -> None:
+        if not self.is_admin:
+            return
+        self._users_dialog = UsersDialog(self.api, self.me, self)
+        self._users_dialog.finished.connect(lambda _r: setattr(self, "_users_dialog", None))
+        self._users_dialog.show()
+
+    def open_account(self) -> None:
+        result = AccountDialog(self.api, self.me.get("username", ""), self).exec()
+        if result in (AccountDialog.LOGOUT, AccountDialog.SWITCH):
+            if result == AccountDialog.LOGOUT:
+                forget_session(self.settings.effective_url, self.settings.username)
+                self.api.logout()
+            self.api.close()
+            self._relogin("Abgemeldet." if result == AccountDialog.LOGOUT else "")
+
+    # =========================================================== Drag & Drop
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls() and any(u.isLocalFile() for u in event.mimeData().urls()):
             event.acceptProposedAction()
-        elif event.mimeData().hasText():
-            event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        md = event.mimeData()
-        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()
-                 and Path(u.toLocalFile()).suffix.lower() in SUPPORTED_EXTENSIONS]
+        formats = {f".{f}" for f in (self.server_info.get("upload_formats") or ["mp3", "mp4"])}
+        files = [u.toLocalFile() for u in event.mimeData().urls()
+                 if u.isLocalFile() and Path(u.toLocalFile()).suffix.lower() in formats]
         if files:
             self.open_add_dialog(files)
-            event.acceptProposedAction()
-            return
-        text = md.text().strip() if md.hasText() else ""
-        if text.startswith(("http://", "https://")):
-            self.open_add_dialog()
-            self._add_dialog.url_edit.setText(text)
-            self._add_dialog.tabs.setCurrentIndex(0)
             event.acceptProposedAction()
 
     # ============================================================== Fenster
     def _restore_geometry(self) -> None:
-        geo = self.db.get_setting("window_geometry")
-        if geo:
-            self.restoreGeometry(QByteArray.fromBase64(geo.encode()))
+        if self.settings.window_geometry:
+            self.restoreGeometry(QByteArray.fromBase64(self.settings.window_geometry.encode()))
         else:
-            self.resize(1320, 820)
+            self.resize(1340, 840)
 
     def closeEvent(self, event) -> None:
-        try:
-            self.db.set_setting("window_geometry", bytes(self.saveGeometry().toBase64()).decode())
-            pb = self.status.get("playback") or {}
-            if pb.get("state") in ("playing", "paused") and pb.get("track"):
-                self.db.set_setting("last_entry_id", pb["track"].get("entry_id"))
-                self.db.set_setting("last_position", round(float(pb.get("position") or 0), 1))
-        except DatabaseError:
-            pass
-        self.engine.shutdown()
+        self._closing = True
+        self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
+        self.settings.view_playlist_id = self.view_playlist_id
+        save_settings(self.settings)
+        self.api.close()      # nur dieser Client trennt sich – Server und Bot laufen weiter
         super().closeEvent(event)

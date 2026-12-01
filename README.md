@@ -1,25 +1,34 @@
 # Banger Songs Player
 
-Desktop-Musikplayer, der ausschließlich über einen **Discord-Sprachkanal** abspielt. Songs kommen aus
-**Suno-Links**, **direkten Audio-URLs** oder **lokalen MP4-Dateien**. Der PC dient nur als Steuerung
-und als Lieferant der Audioquellen; lokal wird nichts ausgegeben.
+Desktop-Musikplayer, der ausschließlich über einen **Discord-Sprachkanal** abspielt – gemeinsam steuerbar
+von **mehreren Rechnern** gleichzeitig. Ein zentraler Server auf deinem Haupt-PC hält Discord-Bot,
+Songbibliothek, Wiedergabelisten und Wiedergabestatus; die Desktop-App ist auf jedem PC (auch deinem)
+ein Client dieses Servers.
 
 ---
 
 ## Schnellstart
 
-1. `scripts\setup.bat` doppelklicken. Das Skript
-   - sucht Python 3.10–3.14 (bietet sonst die Installation über winget an),
-   - legt `.venv` an und installiert alle Pakete,
-   - prüft FFmpeg und bietet `winget install Gyan.FFmpeg` an,
-   - legt `.env` an, führt die Tests aus und erstellt auf Wunsch eine Desktop-Verknüpfung.
-2. Discord-Bot einrichten (Abschnitt unten) und das Token in der App unter **Einstellungen**
-   (Zahnrad) speichern.
-3. `start.bat` starten, **Bot verbinden**, Server und Sprachkanal wählen, **Beitreten**.
-4. **Song hinzufügen** → URL einfügen oder MP4 wählen → doppelklicken zum Abspielen.
+**Server-PC (dein Haupt-PC, hier läuft der Discord-Bot)**
+1. `scripts\setup.bat` ausführen, die Frage „Ist dieser PC der SERVER?“ mit **j** beantworten.
+   Installiert Python-Pakete und FFmpeg, auf Wunsch Desktop-Verknüpfung und Server-Autostart.
+2. `start.bat` → **„Dieser PC ist der Server“** → beim ersten Mal ein **Admin-Konto** anlegen.
+3. Einstellungen (Zahnrad) → Bot-Token eintragen (siehe „Discord-Bot einrichten“) → Bot verbinden,
+   Server/Sprachkanal wählen, **Beitreten**.
+4. **Benutzer** → für jeden Freund ein Konto anlegen.
+5. Einstellungen → Abschnitt **Server**: die Adresse (über Tailscale `http://100.x.y.z:8765`) an die
+   Freunde weitergeben.
 
-Zur Fehlersuche gibt es `scripts\start-debug.bat` (mit Konsole). Die Logs liegen in `logs\app.log`
-und `logs\engine.log`.
+**Weitere PCs (Freunde)**
+1. Auf dem Server-PC `scripts\package-client.bat` ausführen → `Banger-Songs-Player-Client.zip`
+   (nur Programmcode, ohne Datenbank, Songs und Token) an Freunde geben.
+2. Freund entpackt, führt `scripts\setup.bat` aus (Frage „SERVER?“ mit **n**), installiert Tailscale
+   (siehe „Fernzugriff über Tailscale“) und startet `start.bat` → **„Mit dem Server verbinden“** →
+   Adresse, Benutzername, Passwort.
+
+Der Server läuft unabhängig von den Fenstern weiter: Schließt jemand die App – auch du auf dem Server-PC –,
+läuft die Musik weiter. Beenden lässt sich der Server in den Einstellungen (nur Admins) oder über das
+Konsolenfenster von `scripts\start-server.bat`. Logs: `logs\server.log` und `logs\app.log`.
 
 ---
 
@@ -54,49 +63,148 @@ Steuerung von Benutzerkonten und keine inoffiziellen Endpunkte.
 ## Architektur
 
 ```
-┌──────────────────────────── Desktop-Prozess (PySide6) ────────────────────────────┐
-│  MainWindow ── LibraryPanel / PlaylistPanel / PlayerBar / DiscordPanel             │
-│     │                                                                              │
-│     ├─ LibraryService ── SQLite (data\library.db)                                  │
-│     │      └─ SourceRegistry ── SunoSource │ DirectUrlSource │ LocalFileSource     │
-│     │                              (Import/Prüfung im Worker-Thread, ffprobe)      │
-│     └─ EngineClient ── QProcess (startet Engine) + QTcpSocket (JSON-Lines)         │
-└────────────────────────────────────────┬───────────────────────────────────────────┘
-                                         │ 127.0.0.1, Sitzungsgeheimnis
-┌────────────────────────── Audio-Engine-Prozess (asyncio) ─────────────────────────┐
-│  EngineServer (IPC) → EngineService (Queue, Zustand, Auto-Weiter, Fehler)          │
-│                         ├─ SourceRegistry.resolve()  (frischer Audio-Link je Song) │
-│                         └─ DiscordBackend (discord.py 2.7+, DAVE)                  │
-│                               FFmpeg → PCM 48 kHz/Stereo → Opus → Sprachkanal      │
-└────────────────────────────────────────────────────────────────────────────────────┘
+ PC A (Server-PC)                                         PC B / PC C (Freunde)
+┌──────────────────────────── Server-Prozess ───────────────────────┐     ┌──────────────┐
+│ python -m src.server  (genau EINE Instanz – Sperrdatei)            │     │ Desktop-App  │
+│                                                                    │     │ (Client)     │
+│  HTTP/WebSocket-API (aiohttp)  ◄────────── LAN / Tailscale ────────┼─────┤ ApiClient:   │
+│    · Anmeldung, Rechteprüfung, Netzfilter                          │     │ WebSocket +  │
+│    · REST + /api/ws (Snapshot + Echtzeit-Ereignisse)               │     │ HTTP-Upload/ │
+│    · Upload/Download von Mediendateien                             │     │ Download     │
+│  ServerCore  – zentrale Befehlsausführung, Client-Verwaltung       │     └──────────────┘
+│  CentralLibrary – SQLite (data\library.db) + Medienspeicher (songs\)│
+│  EngineService – Warteschlange, Wiedergabezustand                  │     ┌──────────────┐
+│  DiscordBackend – einzige Discord-Verbindung, FFmpeg → Opus/DAVE   │◄────┤ Desktop-App  │
+└────────────────────────────────────────────────────────────────────┘     │ auf PC A     │
+                                                                           │ (auch Client)│
+                                                                           └──────────────┘
 ```
 
 ### Entscheidungen und Begründungen
 
-- **Zwei Prozesse (Oberfläche und Engine).** discord.py braucht eine eigene asyncio-Schleife, Qt hat
-  seine eigene Ereignisschleife. Getrennte Prozesse halten die Oberfläche flüssig, und ein Absturz der
-  Audioverarbeitung reißt die Oberfläche nicht mit. Die Oberfläche startet die Engine automatisch,
-  startet sie nach einem Absturz neu (bis zu 3× in 2 Minuten) und beendet sie beim Schließen. Endet die
-  Oberfläche unerwartet, bemerkt die Engine das am geschlossenen stdin und beendet sich selbst.
-- **Lokale Schnittstelle als JSON-Lines über TCP auf `127.0.0.1`.** Sie braucht keine Zusatzpakete,
-  funktioniert unter Windows zuverlässig und lässt sich gut testen. Die Engine bindet nur an localhost,
-  wählt einen freien Port und lässt nur Clients mit dem Sitzungsgeheimnis zu, das die Oberfläche beim
-  Start per Umgebungsvariable übergibt. Jede Anfrage bekommt eine Antwort mit `ok`/`error`.
-  Statusänderungen kommen als Ereignisse, die Position alle 0,5 s. Das Protokoll steht in
-  `src/application/protocol.py`.
-- **Die Engine hält die Warteschlange.** Der automatische Wechsel zum nächsten Song, Zufall und
-  Wiederholung laufen deshalb ohne die Oberfläche. Die Oberfläche speichert die Wiedergabelisten in
-  SQLite und schickt bei jeder Änderung die aktuelle Liste (`set_queue`).
-- **Audio-Weg:** FFmpeg dekodiert nur den Audiostream (`-vn -sn -dn`) zu rohem PCM s16le, 48 kHz,
-  Stereo. discord.py kodiert das mit libopus (C-Bibliothek, wenig CPU) in 20-ms-Frames und sendet es.
-  Die Lautstärke wirkt per `PCMVolumeTransformer` nur auf diesen Datenstrom, die Systemlautstärke
-  bleibt unverändert. Die Opus-Bitrate richtet sich nach der Bitrate des Sprachkanals. Es gibt im
-  ganzen Programm keinen Ausgabepfad zu einem lokalen Audiogerät, und die Oberfläche nutzt kein
-  QtMultimedia.
-- **Seek** startet FFmpeg mit `-ss` an der Zielposition neu (schnelles Input-Seeking). Die Position
-  ergibt sich exakt aus der Zahl gesendeter 20-ms-Frames.
-- **Keine doppelte Wiedergabe:** Jede Wiedergabe trägt eine Generationsnummer. Vor jedem Start wird
-  gestoppt, und Rückmeldungen veralteter Generationen werden verworfen.
+- **Server und Bot in einem Prozess, aber getrennte Komponenten.** Der bisherige Engine-Prozess wurde
+  zum zentralen Server erweitert (geringster Umbau). API, Bibliothek, Playback-Service und Discord-Backend
+  sind getrennte Klassen mit klaren Schnittstellen. Eine Sperrdatei (`data\server.lock`) und der belegte
+  Port verhindern einen zweiten Server – und damit eine zweite Discord-Verbindung. Clients starten nie
+  einen Bot; auf dem Server-PC startet die App höchstens den Server, falls er noch nicht läuft.
+- **SQLite als zentrale Datenbank.** Nur der Server-Prozess öffnet die Datenbank; Clients greifen
+  ausschließlich über die API zu. Für eine Freundesgruppe ist das sicher und wartungsfrei (kein
+  zusätzlicher Datenbankserver), Transaktionen und WAL-Modus sorgen für Konsistenz. Das Datenmodell ist
+  relational mit Fremdschlüsseln und Indizes; ein späterer Wechsel zu PostgreSQL betrifft nur
+  `src\library\database.py`.
+- **Mediendateien im Dateisystem, nicht in der Datenbank.** `songs\` auf dem Server ist der zentrale
+  Medienspeicher; die Datenbank speichert nur die Referenz (`stored_filename`), Größe, Format und
+  SHA-256-Prüfsumme. Die Schnittstelle `MediaStore` erlaubt später andere Speicher (NAS, Objektspeicher).
+- **WebSocket für Befehle und Echtzeit, REST für Skripte, HTTP für Dateien.** aiohttp ist über discord.py
+  bereits installiert – kein zusätzliches Framework. Nach jeder (Wieder-)Verbindung erhält ein Client
+  einen vollständigen Snapshot, verpasste Ereignisse führen deshalb nie zu dauerhaften Abweichungen.
+- **Konfliktbehandlung.** Wiedergabebefehle laufen nacheinander durch eine Sperre des Playback-Service –
+  der zuletzt verarbeitete Befehl bestimmt den Zustand, Rückmeldungen veralteter Wiedergaben werden über
+  Generationsnummern verworfen. Playlist-Änderungen sind Transaktionen mit Revisionszähler: Hinzufügen,
+  Entfernen und Einzelverschieben wirken immer auf den aktuellen Stand (kein Datenverlust bei
+  gleichzeitigen Änderungen); komplettes Umsortieren mit veralteter Revision wird als Konflikt abgelehnt,
+  und der Client bekommt sofort den aktuellen Stand.
+- **Audio-Weg (unverändert):** FFmpeg dekodiert nur den Audiostream zu PCM 48 kHz Stereo, discord.py
+  kodiert mit libopus und verschlüsselt per DAVE. Lautstärke wirkt nur auf das Discord-Signal.
+
+### Echtzeit-Ereignisse
+
+`status` (Wiedergabe, Bot, Sprachkanal), `playback` (started/paused/resumed/stopped/track_changed/
+volume_changed mit auslösendem Benutzer), `song_added`, `song_updated`, `song_deleted`, `playlist_created`,
+`playlist_updated` (umbenannt, hinzugefügt, entfernt, umsortiert, geleert), `playlist_deleted`,
+`clients_changed`, `settings_changed`, `users_changed` (nur Admins), `error`.
+
+### REST-API (Auszug, alle mit `Authorization: Bearer <Token>`)
+
+| Methode | Pfad | Funktion |
+|---|---|---|
+| GET | `/api/health` | Erreichbarkeit (ohne Anmeldung) |
+| POST | `/api/login`, `/api/logout` | Anmelden (liefert Token) / Abmelden |
+| GET | `/api/status` | Wiedergabestatus |
+| POST | `/api/playback/{play,pause,resume,stop,next,previous,seek,set_volume,…}` | Steuerung |
+| GET/POST | `/api/songs`, `/api/songs/upload`, `/api/songs/import-url` | Songs auflisten/suchen, hochladen |
+| GET/PATCH/DELETE | `/api/songs/{id}` · GET `/api/songs/{id}/file` | Details, Metadaten, löschen, Download |
+| GET/POST | `/api/playlists` · GET/PATCH/DELETE `/api/playlists/{id}` | Playlists |
+| POST/DELETE/PUT | `/api/playlists/{id}/songs`, `/entries/{entry}`, `/order` | Einträge, Reihenfolge |
+| GET/DELETE | `/api/clients`, `/api/clients/{id}` | verbundene Clients, trennen (Admin) |
+| GET/POST/PATCH/DELETE | `/api/users…` | Benutzerverwaltung (Admin) |
+
+Upload: `POST /api/songs/upload?playlist_id=<id>` mit Rohdaten im Body und Header `X-Filename`.
+
+---
+
+## Benutzer und Berechtigungen
+
+| | Administrator | Standardbenutzer |
+|---|---|---|
+| Songs suchen, abspielen, pausieren, überspringen, Lautstärke | ✓ | ✓ |
+| Sprachkanal betreten/verlassen | ✓ | ✓ |
+| Songs hochladen, URL importieren | ✓ | ✓ (`BSP_USERS_CAN_UPLOAD`) |
+| Playlists anlegen/umbenennen/bearbeiten | ✓ | ✓ (`BSP_USERS_CAN_EDIT_PLAYLISTS`) |
+| Songtitel/Künstler bearbeiten | ✓ | ✓ (`BSP_USERS_CAN_EDIT_SONGS`) |
+| Songs und Playlists löschen | ✓ | – |
+| Bot verbinden/trennen, Server-Einstellungen, Server beenden | ✓ | – |
+| Benutzer verwalten, Clients trennen/abmelden | ✓ | – |
+
+- Das erste Konto wird bei der Ersteinrichtung **direkt am Server-PC** angelegt und ist Administrator.
+- Passwörter werden nur als PBKDF2-SHA256-Hash gespeichert. Sitzungen sind zufällige Tokens (30 Tage),
+  in der Datenbank liegt nur deren Hash; „Angemeldet bleiben“ legt das Token in der
+  Windows-Anmeldeinformationsverwaltung des jeweiligen PCs ab.
+- Nach 5 falschen Passwörtern ist die Anmeldung von dieser Adresse eine Minute gesperrt.
+- Das **Discord-Bot-Token verlässt den Server-PC nie**: Clients können es weder senden noch abrufen.
+
+## Fernzugriff über Tailscale
+
+Tailscale verbindet eure PCs zu einem privaten, verschlüsselten Netz – ohne Portfreigabe am Router.
+
+1. Auf dem Server-PC und bei jedem Freund <https://tailscale.com/download> installieren und anmelden.
+2. Freunde ins eigene Tailnet holen: in der Tailscale-Verwaltung (admin console) unter **Users → Invite**
+   einladen – oder den Server-PC per **Share** gezielt mit einzelnen Freunden teilen (dann sehen sie nur
+   diesen einen PC).
+3. Die Tailscale-Adresse des Server-PCs (beginnt mit `100.`) steht in der App unter Einstellungen →
+   Server. Freunde verbinden sich mit `http://100.x.y.z:8765`.
+4. Windows-Firewall: Beim ersten Serverstart nur **private Netzwerke** erlauben.
+
+Der Server nimmt ohnehin nur Verbindungen von localhost, aus privaten Netzen und aus dem Tailscale-Bereich
+(`100.64.0.0/10`) an; Anfragen aus dem öffentlichen Internet werden abgelehnt. Über Tailscale ist die
+Verbindung Ende-zu-Ende verschlüsselt (WireGuard), daher genügt HTTP.
+
+**Ohne Tailscale (nicht empfohlen):** Portfreigabe am Router, (Dyn)DNS-Name, TLS-Zertifikat in
+`BSP_SERVER_TLS_CERT`/`BSP_SERVER_TLS_KEY` und `BSP_SERVER_ALLOW_PUBLIC=1` setzen. Dann ist der Server
+öffentlich angreifbar – nur mit starken Passwörtern.
+
+## Migration bestehender Daten
+
+Beim ersten Start des Servers passiert automatisch (und nur einmal):
+1. **Sicherung** der Datenbank nach `data\backups\library-…-vor-schema-v2.db`; schlägt sie fehl, wird
+   nicht migriert.
+2. **Schema-Erweiterung** auf Version 2 in einer Transaktion (Benutzer, Sitzungen, Medien-Metadaten,
+   Playlist-Revisionen). Songs, Playlists, Reihenfolgen und Einstellungen bleiben erhalten.
+3. **Medien-Zentralisierung** (vorher zweite Sicherung `…-vor-medien-migration.db`): Songs, deren Datei
+   außerhalb von `songs\` liegt (z. B. im Downloads-Ordner), werden in den zentralen Speicher **kopiert** –
+   die Originale bleiben unangetastet. Dateien, die schon in `songs\` liegen, werden nur zugeordnet.
+   Fehlende Dateien werden als „fehlt“ markiert, ihr Eintrag bleibt bestehen. Jede Datei wird einzeln
+   übernommen; ein Fehler bei einer Datei bricht nur diese ab (bereits kopierte Datei wird entfernt).
+4. **Ordner-Abgleich:** Dateien in `songs\`, die noch keinem Song gehören, werden aufgenommen – Dateien
+   mit identischem Inhalt (SHA-256) werden dabei nicht doppelt angelegt.
+
+Rückgängig machen: Server beenden, `data\library.db` durch die Sicherung ersetzen.
+
+## Backup und Wiederherstellung
+
+`scripts\backup.bat` sichert nach `backups\` (oder `BSP_BACKUP_DIR`, z. B. eine externe Platte/NAS):
+die Datenbank (konsistente Online-Sicherung mit Integritätsprüfung, die letzten 14 Stände), die Songs
+(inkrementeller Spiegel), Vorschaubilder und die Konfigurationsvorlagen. Die `.env` mit Bot-Token nur mit
+`scripts\backup.bat --include-secrets`. Läuft auch bei aktivem Server. Für regelmäßige Sicherungen in der
+Windows-Aufgabenplanung täglich `scripts\backup.bat` einplanen.
+
+**Wiederherstellung nach Totalausfall:**
+1. Projektordner (bzw. Client-Paket) auf den neuen PC kopieren, `scripts\setup.bat` (Server = j).
+2. Aus dem Backup kopieren: `database\library-<neuester>.db` → `data\library.db`, `songs\*` → `songs\`,
+   `thumbnails\*` → `data\thumbnails\`.
+3. Bot-Token neu eintragen (Einstellungen) oder gesicherte `.env` zurückkopieren.
+4. `start.bat` → „Dieser PC ist der Server“ → mit den bisherigen Benutzerkonten anmelden. Ändert sich die
+   Tailscale-Adresse, die neue Adresse an die Freunde weitergeben.
 
 ---
 
@@ -220,6 +328,12 @@ Gegentest eine `.wav` schicken (Ablehnung) und von einem nicht freigeschalteten 
 
 ## Sicherheit
 
+- Zugriff nur nach Anmeldung; jede Anfrage und jeder Befehl wird serverseitig auf Berechtigung geprüft
+  (auch Uploads, Downloads, Wiedergabe). Gesperrte/gelöschte Konten verlieren sofort den Zugriff.
+- Netzfilter: nur localhost, private Netze und Tailscale; öffentliche Adressen werden abgelehnt.
+- Uploads: Größenlimit, Formatliste, Signaturprüfung, ffprobe (Audiospur), gestreamt in versteckte
+  `.part`-Dateien, erst nach Prüfung und Datenbankeintrag sichtbar; bei jedem Fehler wird aufgeräumt.
+
 - Token nur in der Windows-Anmeldeinformationsverwaltung oder in `.env`, nie in Datenbank, Code oder
   Log. Ein Log-Filter maskiert zusätzlich alles, was wie ein Token aussieht. Die Datenbank lehnt
   Einstellungsschlüssel mit „token“ ab.
@@ -239,18 +353,22 @@ Gegentest eine `.wav` schicken (Ablehnung) und von einem nicht freigeschalteten 
 ```
 app.py                     Startpunkt der Desktop-App
 start.bat                  Start ohne Konsole
-scripts\setup.bat/.ps1     Einrichtung (venv, Pakete, FFmpeg, Verknüpfung)
+scripts\setup.bat/.ps1     Einrichtung (Server oder Client, venv, Pakete, FFmpeg, Autostart)
+scripts\start-server.bat   Server mit sichtbarer Konsole starten
+scripts\backup.bat         Sicherung von Datenbank, Songs, Konfiguration
+scripts\package-client.bat Client-Paket (ZIP) für Freunde erstellen
 scripts\start-debug.bat    Start mit Konsole
 scripts\run-tests.bat      Tests ausführen
 src\config\                Pfade, .env, Token-Ablage, Logging mit Maskierung
 src\library\               Datenmodell + SQLite (automatisch angelegt, versioniert)
 src\sources\               Quellenvertrag, Adapter (lokal, URL, Suno), sichere HTTP-Hilfen
 src\audio\                 FFmpeg-/ffprobe-Aufrufe, Audioformat
-src\application\           Warteschlange, IPC-Protokoll, Bibliotheksdienst
-src\engine\                Engine-Prozess: Service, IPC-Server, Backend-Schnittstelle
+src\application\           Warteschlangenlogik
+src\server\                Zentraler Server: API, ServerCore, Bibliothek, Auth, Medienspeicher, Backup
+src\engine\                Playback-Service (Warteschlange, Zustand) und Backend-Schnittstelle
 src\discord_bot\           discord.py-Backend, Audioquelle mit Positionszählung
 src\dm_downloader\         DM-Downloader: Prüfung, Download, sichere Ablage im Songs-Ordner
-src\ui\                    PySide6-Oberfläche
+src\ui\                    PySide6-Client: Anmeldung, ApiClient, Hauptfenster, Dialoge
 tests\                     pytest-Suite (u. a. echte FFmpeg-Pipeline mit MP4 und HTTP)
 assets\                    App-Icon
 songs\                     Songs-Ordner (DM-Downloads, automatische Übernahme in die Bibliothek)
@@ -259,10 +377,15 @@ data\, logs\               werden zur Laufzeit angelegt
 
 ## Tests
 
-`scripts\run-tests.bat` oder `.venv\Scripts\python -m pytest`. Die Suite prüft Datenbank,
-Warteschlangenlogik, URL-Validierung, alle Quellenadapter (Suno mit simulierten Antworten), die
-komplette Engine-Steuerung mit einem simulierten Discord-Backend, die IPC-Authentifizierung und die
-echte FFmpeg-Konvertierung (MP4 und HTTP-Stream → 48-kHz-PCM, Seek).
+`scripts\run-tests.bat` oder `.venv\Scripts\python -m pytest`. Neben Bibliothek, Warteschlange, Quellen,
+FFmpeg-Pipeline, DM-Downloader und Discord-Backend prüft `tests\test_server.py` den echten Server
+(aiohttp, echte WebSocket-/HTTP-Clients, Discord nachgebildet): mehrere gleichzeitige Clients,
+synchroner Wiedergabestatus, gleichzeitige Befehle, Trennen/Wiederverbinden mit Snapshot, genau eine
+Bot-Verbindung, Uploads (auch doppelte, ungültige, abgebrochene, Datenbankfehler), gleichzeitige
+Playlist-Änderungen und Konflikte, Rechte, Token-Schutz, Netzfilter, Neustart, Instanz-Sperre, Migration
+und Backup. Alle Tests arbeiten in temporären Ordnern.
+
+---
 
 ## Bekannte Einschränkungen
 

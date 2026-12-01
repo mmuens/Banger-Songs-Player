@@ -97,6 +97,10 @@ class LibraryModel(QAbstractTableModel):
             if col == 1:
                 return song.artist or ""
             if col == 2:
+                if song.missing:
+                    return "fehlt"
+                if song.source_type == SourceType.LOCAL and song.file_format:
+                    return song.file_format.upper()
                 return SourceType.LABELS.get(song.source_type, song.source_type)
             if col == 3:
                 return fmt_time(song.duration) if song.duration else ""
@@ -106,7 +110,12 @@ class LibraryModel(QAbstractTableModel):
                 except ValueError:
                     return song.added_at
         if role == Qt.ItemDataRole.ToolTipRole:
-            return song.local_path or song.source
+            parts = [song.original_filename or song.source]
+            if song.uploaded_by:
+                parts.append(f"hinzugefügt von {song.uploaded_by}")
+            if song.missing:
+                parts.append("Datei fehlt auf dem Server")
+            return " · ".join(parts)
         if role == Qt.ItemDataRole.ForegroundRole and col in (1, 2, 3, 4):
             return QColor(theme.MUTED)
         if role == Qt.ItemDataRole.UserRole:
@@ -121,6 +130,8 @@ class LibraryPanel(QWidget):
     play_now = Signal(str)            # song_id
     delete_songs = Signal(list)       # song_ids
     add_requested = Signal()
+    edit_song = Signal(str)
+    download_song = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -193,6 +204,15 @@ class LibraryPanel(QWidget):
         self.empty_hint.setWordWrap(True)
         lay.addWidget(self.empty_hint)
 
+    def set_permissions(self, *, can_upload: bool, can_edit_songs: bool, can_edit_playlists: bool,
+                        is_admin: bool) -> None:
+        self._can_edit_songs = can_edit_songs
+        self._is_admin = is_admin
+        self._can_edit_playlists = can_edit_playlists
+        self.add_btn.setVisible(can_upload)
+        self.del_btn.setVisible(is_admin)
+        self.queue_btn.setEnabled(can_edit_playlists)
+
     def set_songs(self, songs: list[Song]) -> None:
         self.model.set_songs(songs)
         self.count_label.setText(f"{len(songs)} Songs" if songs else "")
@@ -215,17 +235,28 @@ class LibraryPanel(QWidget):
         if not idx.isValid():
             return
         ids = self.selected_ids()
+        song = self._song_at(idx)
         menu = QMenu(self)
         a_play = QAction(icon("play"), "Jetzt abspielen", menu)
-        a_play.triggered.connect(lambda: self.play_now.emit(self._song_at(idx).id))
-        a_queue = QAction(icon("queue_add"), "Zur Wiedergabeliste hinzufügen", menu)
-        a_queue.triggered.connect(lambda: self.add_to_playlist.emit(ids))
-        a_del = QAction(icon("delete", theme.DANGER), "Aus der Bibliothek löschen", menu)
-        a_del.triggered.connect(lambda: self.delete_songs.emit(ids))
+        a_play.triggered.connect(lambda: self.play_now.emit(song.id))
         menu.addAction(a_play)
-        menu.addAction(a_queue)
-        menu.addSeparator()
-        menu.addAction(a_del)
+        if getattr(self, "_can_edit_playlists", True):
+            a_queue = QAction(icon("queue_add"), "Zur Wiedergabeliste hinzufügen", menu)
+            a_queue.triggered.connect(lambda: self.add_to_playlist.emit(ids))
+            menu.addAction(a_queue)
+        if getattr(self, "_can_edit_songs", True):
+            a_edit = QAction(icon("edit"), "Titel/Künstler bearbeiten …", menu)
+            a_edit.triggered.connect(lambda: self.edit_song.emit(song.id))
+            menu.addAction(a_edit)
+        if song.source_type == SourceType.LOCAL and song.stored_filename and not song.missing:
+            a_dl = QAction(icon("down"), "Herunterladen …", menu)
+            a_dl.triggered.connect(lambda: self.download_song.emit(song.id))
+            menu.addAction(a_dl)
+        if getattr(self, "_is_admin", True):
+            menu.addSeparator()
+            a_del = QAction(icon("delete", theme.DANGER), "Aus der Bibliothek löschen", menu)
+            a_del.triggered.connect(lambda: self.delete_songs.emit(ids))
+            menu.addAction(a_del)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
 
@@ -256,7 +287,9 @@ class PlaylistPanel(QWidget):
     play_entry = Signal(int)
     remove_entries = Signal(list)
     reorder = Signal(list)
+    move_entry = Signal(int, int)     # entry_id, neuer Index
     clear = Signal()
+    play_playlist = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -270,19 +303,28 @@ class PlaylistPanel(QWidget):
         head.addStretch()
         self.info = label("", "Muted")
         head.addWidget(self.info)
+        self.play_btn = QPushButton(" Abspielen")
+        self.play_btn.setIcon(icon("play"))
+        self.play_btn.setToolTip("Diese Wiedergabeliste im Discord-Kanal abspielen")
+        self.play_btn.clicked.connect(self.play_playlist)
+        head.addWidget(self.play_btn)
         lay.addLayout(head)
+        self.active_label = label("", "Hint")
+        lay.addWidget(self.active_label)
 
         sel = QHBoxLayout()
         self.combo = QComboBox()
         self.combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo.currentIndexChanged.connect(self._combo_changed)
         sel.addWidget(self.combo, 1)
+        self.pl_buttons = {}
         for name, tip, sig in (("add", "Neue Wiedergabeliste", self.create_playlist),
                                ("edit", "Umbenennen", self.rename_playlist),
-                               ("delete", "Wiedergabeliste löschen", self.delete_playlist)):
+                               ("delete", "Wiedergabeliste löschen (nur Administratoren)", self.delete_playlist)):
             b = tool_button(name, tip, 18)
             b.clicked.connect(sig)
             sel.addWidget(b)
+            self.pl_buttons[name] = b
         lay.addLayout(sel)
 
         self.list = PlaylistWidget()
@@ -372,10 +414,27 @@ class PlaylistPanel(QWidget):
         target = r + delta
         if not 0 <= target < self.list.count():
             return
-        ids = self.list.entry_ids()
-        ids[r], ids[target] = ids[target], ids[r]
-        self.reorder.emit(ids)
-        QTimer.singleShot(0, lambda: self.list.setCurrentRow(target))
+        entry_id = self.list.item(r).data(Qt.ItemDataRole.UserRole)
+        self.move_entry.emit(entry_id, target)
+        QTimer.singleShot(150, lambda: self.list.setCurrentRow(target))
+
+    def set_permissions(self, *, can_edit: bool, can_delete: bool) -> None:
+        self._can_edit = can_edit
+        for name in ("add", "edit"):
+            self.pl_buttons[name].setEnabled(can_edit)
+        self.pl_buttons["delete"].setEnabled(can_delete)
+        for b in (self.up_btn, self.down_btn, self.rm_btn, self.clear_btn):
+            b.setEnabled(can_edit)
+        self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove if can_edit
+                                  else QAbstractItemView.DragDropMode.NoDragDrop)
+
+    def set_active(self, is_active: bool, active_name: str | None) -> None:
+        if is_active:
+            self.active_label.setText("▶ Diese Liste läuft gerade im Discord-Kanal")
+        elif active_name:
+            self.active_label.setText(f"Im Kanal läuft gerade: {active_name}")
+        else:
+            self.active_label.setText("")
 
     def _remove(self) -> None:
         ids = [it.data(Qt.ItemDataRole.UserRole) for it in self.list.selectedItems()]
@@ -520,6 +579,15 @@ class PlayerBar(QWidget):
                 return
         self.thumb.setPixmap(pixmap("music", theme.MUTED, 28))
 
+    def set_thumbnail_data(self, data: bytes | None) -> None:
+        if data:
+            px = QPixmap()
+            if px.loadFromData(data):
+                self.thumb.setPixmap(px.scaled(60, 60, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                               Qt.TransformationMode.SmoothTransformation))
+                return
+        self.thumb.setPixmap(pixmap("music", theme.MUTED, 28))
+
     def set_state_text(self, text: str, color: str | None = None) -> None:
         self.state_label.setText(text)
         self.state_label.setStyleSheet(f"color: {color};" if color else "")
@@ -590,10 +658,13 @@ class DiscordPanel(QWidget):
     leave_clicked = Signal()
     refresh_clicked = Signal()
     settings_clicked = Signal()
+    clients_clicked = Signal()
+    users_clicked = Signal()
+    account_clicked = Signal()
 
     STATE_TEXT = {"offline": ("Offline", theme.MUTED), "connecting": ("Verbinde …", theme.WARNING),
                   "online": ("Online", theme.SUCCESS), "reconnecting": ("Verbindung unterbrochen …", theme.WARNING),
-                  "error": ("Fehler", theme.DANGER), "engine": ("Audio-Engine startet …", theme.WARNING)}
+                  "error": ("Fehler", theme.DANGER), "engine": ("Warte auf den Server …", theme.WARNING)}
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -615,6 +686,25 @@ class DiscordPanel(QWidget):
         self.settings_btn.clicked.connect(self.settings_clicked)
         title_row.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(title_row)
+        lay.addSpacing(4)
+
+        # Server-Verbindung und Konto
+        self.session_label = label("", "Hint")
+        self.session_label.setWordWrap(True)
+        lay.addWidget(self.session_label)
+        acc = QHBoxLayout()
+        self.clients_btn = QPushButton("Clients")
+        self.clients_btn.setToolTip("Verbundene Rechner anzeigen")
+        self.clients_btn.clicked.connect(self.clients_clicked)
+        self.users_btn = QPushButton("Benutzer")
+        self.users_btn.setToolTip("Benutzerkonten verwalten (nur Administratoren)")
+        self.users_btn.clicked.connect(self.users_clicked)
+        self.account_btn = QPushButton("Konto")
+        self.account_btn.setToolTip("Passwort ändern, abmelden, Server wechseln")
+        self.account_btn.clicked.connect(self.account_clicked)
+        for b in (self.clients_btn, self.users_btn, self.account_btn):
+            acc.addWidget(b)
+        lay.addLayout(acc)
         lay.addSpacing(8)
 
         lay.addWidget(label("Discord", "SectionTitle"))
@@ -673,6 +763,7 @@ class DiscordPanel(QWidget):
 
         self._bot_state = "offline"
         self._suppress = False
+        self._is_admin = True
         self.set_bot_state("engine")
         self.set_voice(None, None, "disconnected")
 
@@ -695,7 +786,8 @@ class DiscordPanel(QWidget):
         self.connect_btn.setObjectName("" if online else "Primary")
         self.connect_btn.style().unpolish(self.connect_btn)
         self.connect_btn.style().polish(self.connect_btn)
-        self.connect_btn.setEnabled(state not in ("connecting", "engine"))
+        self.connect_btn.setEnabled(state not in ("connecting", "engine") and self._is_admin)
+        self.connect_btn.setToolTip("" if self._is_admin else "Nur Administratoren können den Bot verbinden/trennen.")
         for w in (self.guild_combo, self.channel_combo, self.join_btn, self.refresh_btn):
             w.setEnabled(online)
         if not online:
@@ -769,6 +861,21 @@ class DiscordPanel(QWidget):
             self.hint.setText("Der Bot kann keinem Kanal beitreten. Benötigt: View Channel, Connect, Speak.")
         else:
             self.hint.setText("")
+
+    def set_session(self, server: str, username: str, role: str, conn_state: str, clients: int) -> None:
+        role_txt = "Administrator" if role == "admin" else "Benutzer"
+        state_txt = {"connected": f"verbunden · {clients} Client(s) online", "reconnecting": "Verbindung unterbrochen – "
+                     "verbinde neu …", "connecting": "verbinde …", "offline": "getrennt"}.get(conn_state, conn_state)
+        color = theme.SUCCESS if conn_state == "connected" else theme.WARNING
+        self.session_label.setText(f"Server <b>{server}</b> · {username} ({role_txt})<br>"
+                                   f"<span style='color:{color}'>{state_txt}</span>")
+        self.users_btn.setVisible(role == "admin")
+
+    def set_admin(self, is_admin: bool) -> None:
+        if is_admin != self._is_admin:
+            self._is_admin = is_admin
+            self._bot_key = None
+            self.set_bot_state(self._bot_state)
 
     def set_ffmpeg(self, ok: bool) -> None:
         self.ffmpeg_label.setText("" if ok else "⚠ FFmpeg nicht gefunden – Wiedergabe nicht möglich. "

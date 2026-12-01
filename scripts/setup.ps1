@@ -52,9 +52,14 @@ Write-Host "Installiere Pakete ..."
 & $venvPy -m pip install -r requirements-dev.txt --disable-pip-version-check
 if ($LASTEXITCODE -ne 0) { Write-Host "Paketinstallation fehlgeschlagen." -ForegroundColor Red; exit 1 }
 
+# --------------------------------------------------------------- Server oder Client?
+$isServer = $true
+$ans = Read-Host "Ist dieser PC der SERVER (hier laeuft der Discord-Bot)? (j = Server, n = nur Client fuer Freunde)"
+if ($ans -match "^[nN]") { $isServer = $false }
+
 # ------------------------------------------------------------------------ FFmpeg
 $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
-if (-not $ffmpeg -and -not (Test-Path "tools\ffmpeg\bin\ffmpeg.exe")) {
+if ($isServer -and -not $ffmpeg -and -not (Test-Path "tools\ffmpeg\bin\ffmpeg.exe")) {
     Write-Host "FFmpeg wurde nicht gefunden (wird für die Audiokonvertierung benötigt)." -ForegroundColor Yellow
     $ans = Read-Host "FFmpeg jetzt mit winget installieren? (j/n)"
     if ($ans -match "^[jJyY]") {
@@ -64,7 +69,7 @@ if (-not $ffmpeg -and -not (Test-Path "tools\ffmpeg\bin\ffmpeg.exe")) {
     } else {
         Write-Host "Alternativ: FFmpeg-Build nach tools\ffmpeg\ entpacken (tools\ffmpeg\bin\ffmpeg.exe)."
     }
-} else {
+} elseif ($isServer) {
     Write-Host "FFmpeg gefunden." -ForegroundColor Green
 }
 
@@ -93,5 +98,27 @@ if ($ans -match "^[jJyY]") {
     Write-Host "Verknüpfung erstellt." -ForegroundColor Green
 }
 
+# --------------------------------------------------- Server-Autostart (nur Server-PC)
+if ($isServer) {
+    $ans = Read-Host "Server automatisch beim Windows-Start starten (unsichtbar im Hintergrund)? (j/n)"
+    if ($ans -match "^[jJyY]") {
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Startup")) "Banger Songs Player Server.lnk"))
+        $lnk.TargetPath = Join-Path $Root ".venv\Scripts\pythonw.exe"
+        $lnk.Arguments = "-m src.server"
+        $lnk.WorkingDirectory = $Root
+        $lnk.Description = "Banger Songs Player - zentraler Server"
+        $lnk.Save()
+        Write-Host "Autostart eingerichtet." -ForegroundColor Green
+    }
+    Write-Host ""
+    Write-Host "Hinweis: Beim ersten Serverstart fragt die Windows-Firewall nach dem Netzwerkzugriff." -ForegroundColor Yellow
+    Write-Host "Nur 'Private Netzwerke' erlauben (Heimnetz/Tailscale), NICHT 'Oeffentliche Netzwerke'." -ForegroundColor Yellow
+}
+
 Write-Host ""
-Write-Host "Fertig! Start mit: start.bat" -ForegroundColor Green
+if ($isServer) {
+    Write-Host "Fertig! Start mit: start.bat  ->  'Dieser PC ist der Server' waehlen und Admin-Konto anlegen." -ForegroundColor Green
+} else {
+    Write-Host "Fertig! Start mit: start.bat  ->  'Mit dem Server verbinden' waehlen und die Adresse eintragen." -ForegroundColor Green
+}

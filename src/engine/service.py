@@ -43,8 +43,7 @@ class CommandError(Exception):
         self.message = message
 
 
-PUBLIC_TRACK_KEYS = ("entry_id", "song_id", "title", "artist", "source", "source_type", "duration",
-                     "thumbnail_path")
+PUBLIC_TRACK_KEYS = ("entry_id", "song_id", "title", "artist", "source_type", "duration", "has_thumbnail")
 
 
 class EngineService(BackendListener):
@@ -69,6 +68,8 @@ class EngineService(BackendListener):
         self._tick_task: asyncio.Task | None = None
         self._start_task: asyncio.Task | None = None
         self._closed = False
+        # (entry_id, Position): beim ersten Play nach einem Neustart an dieser Stelle fortsetzen
+        self.resume_hint: tuple | None = None
 
     # ================================================================ Status
     def position(self) -> float:
@@ -263,6 +264,11 @@ class EngineService(BackendListener):
                 start_at = self._resume_position or 0.0
             elif self.queue.ensure_current() is None:
                 raise CommandError("empty_queue", "Die Wiedergabeliste ist leer.")
+            elif self.resume_hint and not start_at:
+                entry, pos = self.resume_hint
+                if (self.queue.current() or {}).get("entry_id") == entry and pos > 2:
+                    start_at = pos
+            self.resume_hint = None
             self._failures = 0
             self._begin(start_at=max(0.0, float(start_at or 0.0)))
         return self.status()

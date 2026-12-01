@@ -1,4 +1,4 @@
-"""Start der Desktop-Anwendung."""
+"""Start der Desktop-App (Client des zentralen Servers)."""
 from __future__ import annotations
 
 import logging
@@ -7,15 +7,15 @@ import traceback
 
 from PySide6.QtCore import QLockFile, Qt
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from ..application.library_service import LibraryService
 from ..config.logging_setup import setup_logging
 from ..config.secrets import redact
-from ..config.settings import APP_ID, APP_NAME, APP_VERSION, get_paths, get_runtime_config, load_dotenv
-from ..library.database import DatabaseError, LibraryDatabase
-from ..sources.registry import SourceRegistry
+from ..config.settings import APP_ID, APP_NAME, APP_VERSION, get_paths, load_dotenv
 from . import theme
+from .api_client import ApiClient
+from .client_config import load_settings
+from .connect_dialog import ConnectDialog
 from .main_window import MainWindow
 
 log = logging.getLogger("app")
@@ -25,8 +25,7 @@ def _install_excepthook() -> None:
     def hook(exc_type, exc, tb):
         text = redact("".join(traceback.format_exception(exc_type, exc, tb)))
         log.error("Unbehandelter Fehler:\n%s", text)
-        app = QApplication.instance()
-        if app is not None:
+        if QApplication.instance() is not None:
             QMessageBox.critical(None, APP_NAME, f"Ein unerwarteter Fehler ist aufgetreten:\n\n{exc}\n\n"
                                                  "Details stehen in logs\\app.log. Die Anwendung läuft weiter.")
     sys.excepthook = hook
@@ -36,7 +35,7 @@ def run() -> int:
     load_dotenv()
     paths = get_paths().ensure()
     setup_logging(paths.logs, "app")
-    log.info("%s %s startet", APP_NAME, APP_VERSION)
+    log.info("%s %s (Client) startet", APP_NAME, APP_VERSION)
     if sys.platform == "win32":
         try:
             import ctypes
@@ -58,21 +57,25 @@ def run() -> int:
     lock = QLockFile(str(paths.data / "app.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
-        QMessageBox.information(None, APP_NAME, "Banger Songs Player läuft bereits.")
+        QMessageBox.information(None, APP_NAME, "Banger Songs Player ist auf diesem PC bereits geöffnet.")
         return 0
 
-    config = get_runtime_config()
-    try:
-        db = LibraryDatabase(paths.database)
-    except DatabaseError as exc:
-        QMessageBox.critical(None, APP_NAME, f"Die Musikbibliothek konnte nicht geöffnet werden:\n{exc}")
-        return 1
-    registry = SourceRegistry(config)
-    service = LibraryService(db, registry, paths)
-    window = MainWindow(db, service, config, paths)
+    settings = load_settings()
+    api = ApiClient()
+
+    def login(message: str = "", auto: bool = True):
+        dlg = ConnectDialog(api, settings, None, auto=auto, message=message)
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.snapshot is None:
+            return None
+        return dlg.snapshot
+
+    snapshot = login()
+    if snapshot is None:
+        api.close()
+        return 0
+    window = MainWindow(api, settings, snapshot, relogin=lambda msg="": login(msg, auto=False))
     window.show()
     code = app.exec()
-    db.close()
     lock.unlock()
-    log.info("Beendet")
+    log.info("Client beendet (der Server läuft weiter)")
     return code

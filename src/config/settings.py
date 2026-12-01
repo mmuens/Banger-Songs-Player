@@ -179,3 +179,45 @@ def get_dm_config() -> DmDownloadConfig:
         max_concurrent=int(number("BSP_DM_MAX_CONCURRENT", 2, 1, 8)),
         timeout=number("BSP_DM_DOWNLOAD_TIMEOUT", 300, 10, 3600),
     )
+
+
+# --------------------------------------------------------------------------- Zentraler Server
+DEFAULT_SERVER_PORT = 8765
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    host: str
+    port: int
+    allow_public: bool
+    tls_cert: str | None
+    tls_key: str | None
+    max_upload_bytes: int
+    upload_formats: tuple
+    server_name: str
+
+    @property
+    def scheme(self) -> str:
+        return "https" if self.tls_cert and self.tls_key else "http"
+
+
+def get_server_config() -> ServerConfig:
+    def num(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(os.environ.get(key) or default)))
+        except ValueError:
+            return default
+
+    formats = tuple(f.strip().lower().lstrip(".") for f in
+                    (os.environ.get("BSP_UPLOAD_FORMATS") or "mp3,mp4,m4a,wav,flac,ogg,opus").split(",") if f.strip())
+    import socket
+    return ServerConfig(
+        host=os.environ.get("BSP_SERVER_HOST") or "0.0.0.0",
+        port=num("BSP_SERVER_PORT", DEFAULT_SERVER_PORT, 1024, 65535),
+        allow_public=_env_flag("BSP_SERVER_ALLOW_PUBLIC", False),
+        tls_cert=os.environ.get("BSP_SERVER_TLS_CERT") or None,
+        tls_key=os.environ.get("BSP_SERVER_TLS_KEY") or None,
+        max_upload_bytes=num("BSP_MAX_UPLOAD_MB", 200, 1, 4096) * 1024 * 1024,
+        upload_formats=formats or ("mp3", "mp4"),
+        server_name=os.environ.get("BSP_SERVER_NAME") or socket.gethostname(),
+    )
